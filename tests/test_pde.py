@@ -262,7 +262,7 @@ def test_implicit_iterative_galerkin_defers_source_sampler_loading(tmp_path: Pat
         name="galerkin",
         path=["ab"],
         rank=2,
-        source_sampler=CompressionSampler(compression=artifact_path, distribution="uniform"),
+        source_sampler=CompressionSampler(compression=artifact_path, distribution={"kind": "uniform"}),
     )
 
     assert edge.resolve_rank() == 2

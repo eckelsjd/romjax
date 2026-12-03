@@ -116,7 +116,7 @@ class CallableModel(BaseModel):
         return self.model_extra
     
     def __call__(self, *args, **kwargs):
-        opts = dict(self.opts)
+        opts = dict(self.opts or {})
         opts.update(kwargs)
         callable_obj = self.callable
         try:

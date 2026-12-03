@@ -358,6 +358,7 @@ class _CompressionSampleableEdge(Edge, ImplicitSampleable):
     """Exercise CompressionSampler through the standard data-generation contract."""
 
     outputs_sampler: Any
+    solve_baseline: bool = False
 
     def forward(self, x):
         return x
@@ -370,8 +371,9 @@ class _CompressionSampleableEdge(Edge, ImplicitSampleable):
         return {"x": jnp.asarray([0.25], dtype=jnp.float32)}
 
     def solve(self, inputs):
-        del inputs
-        raise AssertionError("skip_solve must not evaluate the baseline solution")
+        if not self.solve_baseline:
+            raise AssertionError("skip_solve must not evaluate the baseline solution")
+        return {"y": inputs["x"] + 5.0}
 
     def sample_outputs(self, key, inputs=None, solution=None, conditions=None):
         sample = self.outputs_sampler(
@@ -380,6 +382,8 @@ class _CompressionSampleableEdge(Edge, ImplicitSampleable):
             solution=solution,
             conditions=conditions,
         )
+        if self.solve_baseline:
+            return {**sample["outputs"], "fixed": sample["inputs"]["x"]}
         return sample["outputs"]
 
 
@@ -452,7 +456,8 @@ def test_load_implicit_model_conditions_default_is_include():
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
-def test_generate_implicit_conditions_compression_without_solution(tmp_path, batch_size) -> None:
+@pytest.mark.parametrize("solve_baseline", [False, True])
+def test_generate_implicit_conditions_compression(tmp_path, batch_size, solve_baseline) -> None:
     template = {
         "inputs": {"x": jax.ShapeDtypeStruct((1,), jnp.float32)},
         "outputs": {"y": jax.ShapeDtypeStruct((1,), jnp.float32)},
@@ -475,9 +480,13 @@ def test_generate_implicit_conditions_compression_without_solution(tmp_path, bat
     edge = _CompressionSampleableEdge(
         source="inputs",
         target="outputs",
+        solve_baseline=solve_baseline,
         outputs_sampler=CompressionSampler(
             compression=compression,
-            distribution="uniform",
+            distribution=(
+                {"kind": "normal", "center": "solution", "covariance_scale": 0.0}
+                if solve_baseline else {"kind": "uniform"}
+            ),
             reconstruct=True,
             conditioning={"blocks": [0], "missing": "nan"},
         ),
@@ -491,7 +500,7 @@ def test_generate_implicit_conditions_compression_without_solution(tmp_path, bat
                 "input_seed": 0,
                 "output_seed": 1,
                 "batch_size": batch_size,
-                "skip_solve": True,
+                "skip_solve": not solve_baseline,
                 "skip_evaluate": True,
             }
         },
@@ -500,11 +509,16 @@ def test_generate_implicit_conditions_compression_without_solution(tmp_path, bat
 
     assert generation.run() == 0
     store = H5Store(tmp_path / "conditioned")
-    samples = store.read_batch(store.discover())
+    refs = store.discover()
+    assert sum(ref.kind == "solution" for ref in refs) == (2 if solve_baseline else 0)
+    samples = store.read_batch([ref for ref in refs if ref.kind == "output"])
     assert len(samples) == 4
     for sample in samples:
         assert sample["outputs"]["y"].shape == (1,)
         assert jnp.isfinite(sample["outputs"]["y"]).all()
+        if solve_baseline:
+            np.testing.assert_array_equal(sample["outputs"]["fixed"], [0.25])
+            np.testing.assert_array_equal(sample["outputs"]["y"], [5.25])
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
@@ -2207,7 +2221,8 @@ def test_process_generation_round_trips_external_graph_and_compression(tmp_path,
     )
     compression.dump(config_dir / "compression.h5")
     (config_dir / "sampler.yml").write_text(
-        "!romx:CompressionSampler\ncompression: __parent__/compression.h5\ndistribution: uniform\nreconstruct: true\n",
+        "!romx:CompressionSampler\ncompression: __parent__/compression.h5\n"
+        "distribution: {kind: uniform}\nreconstruct: true\n",
         encoding="utf-8",
     )
     (config_dir / "graph.yml").write_text(

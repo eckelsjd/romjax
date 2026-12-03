@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 from jax.typing import ArrayLike
-from pydantic import AfterValidator, BeforeValidator, Field, PrivateAttr, TypeAdapter, model_validator
+from pydantic import AfterValidator, BeforeValidator, ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 
 from romjax.compression import Compression
 from romjax.operators import UnaryOp
@@ -258,21 +258,49 @@ class CompressionConditioning(DictModel):
         return self.model_dump(exclude={"missing"}, exclude_none=True)
 
 
+class CompressionNormal(DictModel):
+    """Gaussian latent sampling with configurable center and covariance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["normal"] = "normal"
+    center: Literal["empirical", "solution"] = "empirical"
+    covariance: Literal["auto", "full", "diagonal"] = "auto"
+    covariance_scale: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+
+
+class CompressionUniform(DictModel):
+    """Independent uniform sampling within fitted latent bounds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["uniform"] = "uniform"
+
+
+class CompressionArtifact(DictModel):
+    """Sampling delegated to the compression artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["artifact"] = "artifact"
+
+
 class CompressionSampler(SamplerCallable):
     """Sample a compression artifact's latent space.
 
     :param compression: preloaded compression or HDF5 artifact path.
-    :param distribution: latent distribution; ``"artifact"`` delegates to the artifact.
-    :param marginal: use independent marginal normal variances instead of the
-        artifact's joint empirical covariance for ``"normal"`` sampling.
+    :param distribution: latent distribution configuration keyed by ``kind``.
     :param template: optional shape/dtype pytree for unpacking non-reconstructed latents.
     :param reconstruct: whether to decode sampled coordinates through the compression artifact.
     :param conditioning: optional latent selector and missing-template policy.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     compression: Path | str | Compression
-    distribution: Literal["uniform", "normal", "artifact"] = "normal"
-    marginal: bool = False
+    distribution: Annotated[
+        CompressionNormal | CompressionUniform | CompressionArtifact, Field(discriminator="kind")
+    ] = Field(default_factory=CompressionNormal)
     template: ShapeDtypePyTree | None = None
     reconstruct: bool = False
     conditioning: CompressionConditioning | None = None
@@ -291,13 +319,12 @@ class CompressionSampler(SamplerCallable):
     def resolve_sampler(self) -> "CompressionSampler":
         """Validate artifact statistics required by the configured distribution."""
         compression = self.resolve_compression()
-        if self.distribution == "uniform" and compression.latent_bounds() is None:
+        if isinstance(self.distribution, CompressionUniform) and compression.latent_bounds() is None:
             raise ValueError("Uniform latent sampling requires compression latent bounds.")
-        if self.distribution == "normal":
-            if compression.latent_normal() is None:
-                raise ValueError("Normal latent sampling requires compression latent mean and standard deviation.")
+        if isinstance(self.distribution, CompressionNormal):
+            self._normal_statistics(compression, self.distribution)
         if self.conditioning is not None:
-            if self.distribution == "artifact":
+            if isinstance(self.distribution, CompressionArtifact):
                 raise ValueError("Artifact-defined latent sampling does not support conditioning.")
             indices = compression.condition_indices(**self.conditioning.selector_options())
             object.__setattr__(self, "_condition_indices", indices)
@@ -323,15 +350,16 @@ class CompressionSampler(SamplerCallable):
             raise ValueError("Latent sample has an incompatible template size.")
         return jax.tree.unflatten(treedef, unpacked)
 
-    def _conditioning_latent(
+    def _encode_context(
         self,
         compression: Compression,
         *,
         inputs: jaxtyping.PyTree | None,
         solution: jaxtyping.PyTree | None,
         conditions: jaxtyping.PyTree | None,
+        missing: Literal["error", "nan"],
     ) -> jax.Array:
-        """Encode runtime context into the latent vector supplying fixed values."""
+        """Gather runtime context onto the saved template and encode it."""
         assembled: dict[str, Any] = {}
         if inputs is not None:
             assembled["inputs"] = inputs
@@ -347,8 +375,7 @@ class CompressionSampler(SamplerCallable):
                     f"got roots {invalid_roots}."
                 )
             assembled = pytree_merge(assembled, conditions)
-        assert self.conditioning is not None
-        gathered = compression.gather_conditioning_sample(assembled, missing=self.conditioning.missing)
+        gathered = compression.gather_conditioning_sample(assembled, missing=missing)
         return jnp.asarray(compression.compress(gathered))
 
     @staticmethod
@@ -362,46 +389,58 @@ class CompressionSampler(SamplerCallable):
         dtype = jnp.result_type(conditioned, sampled)
         latent = jnp.empty((len(condition_indices) + len(sample_indices),), dtype=dtype)
         latent = latent.at[jnp.asarray(condition_indices, dtype=jnp.int32)].set(conditioned)
-        if not sample_indices:
-            return latent
         return latent.at[jnp.asarray(sample_indices, dtype=jnp.int32)].set(sampled)
 
-    def _conditional_normal(
+    @staticmethod
+    def _normal_statistics(
+        compression: Compression, distribution: CompressionNormal
+    ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """Select the fitted marginal moments and optional joint covariance."""
+        stats = compression.latent_normal()
+        if stats is None:
+            raise ValueError("Normal latent sampling requires compression latent mean and standard deviation.")
+        covariance = getattr(compression, "latent_covariance", None)
+        if distribution.covariance == "full" and covariance is None:
+            raise ValueError("Full normal latent sampling requires a saved latent covariance.")
+        mean, std = stats
+        joint = None if covariance is None or distribution.covariance == "diagonal" else jnp.asarray(covariance)
+        return jnp.asarray(mean), jnp.asarray(std), joint
+
+    def _draw_normal(
         self,
         key: jaxtyping.Key,
         compression: Compression,
-        observed: jax.Array,
-        condition_indices: tuple[int, ...],
+        distribution: CompressionNormal,
+        conditioned: jax.Array | None,
+        condition_indices: tuple[int, ...] | None,
         sample_indices: tuple[int, ...],
+        center: jax.Array | None,
     ) -> jax.Array:
-        """Draw from a marginal or joint Gaussian conditioned on observed coordinates."""
-        mean, std = compression.latent_normal() or (None, None)
-        if mean is None or std is None:  # pragma: no cover - guarded by resolve_sampler
-            raise ValueError("Normal latent sampling requires compression latent mean and standard deviation.")
-        mean = jnp.asarray(mean)
-        std = jnp.asarray(std)
-        condition_array = jnp.asarray(condition_indices, dtype=jnp.int32)
-        sample_array = jnp.asarray(sample_indices, dtype=jnp.int32)
-        conditioned = observed[condition_array]
-        if not sample_indices:
-            return self._scatter_conditioned(conditioned, jnp.asarray([], dtype=mean.dtype), condition_indices, ())
-
-        covariance = getattr(compression, "latent_covariance", None)
-        if self.marginal or covariance is None:
-            sampled = normal(key, shape=(len(sample_indices),), mean=mean[sample_array], std=std[sample_array])
-        else:
-            covariance = jnp.asarray(covariance)
-            sigma_cc = covariance[jnp.ix_(condition_array, condition_array)]
-            sigma_uc = covariance[jnp.ix_(sample_array, condition_array)]
-            sigma_uu = covariance[jnp.ix_(sample_array, sample_array)]
-            gain = sigma_uc @ jnp.linalg.pinv(sigma_cc, hermitian=True)
-            conditional_mean = mean[sample_array] + gain @ (conditioned - mean[condition_array])
-            conditional_covariance = sigma_uu - gain @ sigma_uc.T
-            conditional_covariance = 0.5 * (conditional_covariance + conditional_covariance.T)
-            sampled = jax.random.multivariate_normal(
-                key, conditional_mean, conditional_covariance, method="svd"
-            )
-        return self._scatter_conditioned(conditioned, sampled, condition_indices, sample_indices)
+        """Draw the free coordinates from fitted Gaussian moments."""
+        mean, std, covariance = self._normal_statistics(compression, distribution)
+        free = jnp.asarray(sample_indices, dtype=jnp.int32)
+        if condition_indices is not None:
+            fixed = jnp.asarray(condition_indices, dtype=jnp.int32)
+            free_mean = mean[free]
+            std = std[free]
+            if covariance is not None:
+                sigma_cc = covariance[jnp.ix_(fixed, fixed)]
+                sigma_uc = covariance[jnp.ix_(free, fixed)]
+                gain = sigma_uc @ jnp.linalg.pinv(sigma_cc, hermitian=True)
+                if center is None:
+                    assert conditioned is not None
+                    free_mean = free_mean + gain @ (conditioned - mean[fixed])
+                covariance = covariance[jnp.ix_(free, free)] - gain @ sigma_uc.T
+                covariance = 0.5 * (covariance + covariance.T)
+            mean = free_mean
+        if center is not None:
+            mean = center
+        scale = distribution.covariance_scale
+        if scale == 0:
+            return mean
+        if covariance is None:
+            return normal(key, shape=(len(sample_indices),), mean=mean, std=std * scale**0.5)
+        return jax.random.multivariate_normal(key, mean, covariance * scale, method="svd")
 
     def callable(
         self,
@@ -418,59 +457,61 @@ class CompressionSampler(SamplerCallable):
         compression = self.resolve_compression()
         if self.conditioning is not None and self._condition_indices is None:
             self.resolve_sampler()
-        condition_indices = self._condition_indices
-        observed = None
-        sample_indices: tuple[int, ...] = tuple(range(compression.latent_size()))
-        if condition_indices is not None:
-            observed = self._conditioning_latent(
-                compression, inputs=inputs, solution=solution, conditions=conditions
-            )
-            selected = set(condition_indices)
-            sample_indices = tuple(index for index in sample_indices if index not in selected)
-
-        if self.distribution == "artifact":
+        distribution = self.distribution
+        if isinstance(distribution, CompressionArtifact):
             latent = compression.sample(key)
-        elif self.distribution == "uniform":
-            minval, maxval = compression.latent_bounds() or (None, None)
-            if minval is None or maxval is None:
-                raise ValueError("Uniform latent sampling requires compression latent bounds.")
-            if condition_indices is None:
-                latent = uniform(key, shape=(compression.latent_size(),), minval=minval, maxval=maxval)
-            else:
-                assert observed is not None
-                index_array = jnp.asarray(sample_indices, dtype=jnp.int32)
-                sampled = (
-                    uniform(
-                        key,
-                        shape=(len(sample_indices),),
-                        minval=jnp.asarray(minval)[index_array],
-                        maxval=jnp.asarray(maxval)[index_array],
-                    )
-                    if sample_indices
-                    else jnp.asarray([], dtype=observed.dtype)
-                )
-                latent = self._scatter_conditioned(
-                    observed[jnp.asarray(condition_indices, dtype=jnp.int32)],
-                    sampled,
-                    condition_indices,
-                    sample_indices,
-                )
         else:
-            normal_stats = compression.latent_normal()
-            if normal_stats is None:
-                raise ValueError("Normal latent sampling requires compression latent mean and standard deviation.")
+            condition_indices = self._condition_indices
+            sample_indices = tuple(range(compression.latent_size()))
+            observed = conditioned = None
             if condition_indices is not None:
-                assert observed is not None
-                latent = self._conditional_normal(
-                    key, compression, observed, condition_indices, sample_indices
+                assert self.conditioning is not None
+                observed = self._encode_context(
+                    compression, inputs=inputs, solution=solution, conditions=conditions,
+                    missing=self.conditioning.missing,
                 )
+                conditioned = observed[jnp.asarray(condition_indices, dtype=jnp.int32)]
+                selected = set(condition_indices)
+                sample_indices = tuple(index for index in sample_indices if index not in selected)
+
+            if not sample_indices and conditioned is not None:
+                # The artifact returns condition indices in canonical order.
+                latent = conditioned
             else:
-                mean, std = normal_stats
-                covariance = getattr(compression, "latent_covariance", None)
-                if self.marginal or covariance is None:
-                    latent = normal(key, shape=(compression.latent_size(),), mean=mean, std=std)
+                free = jnp.asarray(sample_indices, dtype=jnp.int32)
+                if isinstance(distribution, CompressionUniform):
+                    bounds = compression.latent_bounds()
+                    if bounds is None:
+                        raise ValueError("Uniform latent sampling requires compression latent bounds.")
+                    minval, maxval = bounds
+                    if condition_indices is not None:
+                        minval, maxval = jnp.asarray(minval)[free], jnp.asarray(maxval)[free]
+                    latent = uniform(key, shape=(len(sample_indices),), minval=minval, maxval=maxval)
                 else:
-                    latent = jax.random.multivariate_normal(key, mean, jnp.asarray(covariance), method="svd")
+                    center = None
+                    if distribution.center == "solution":
+                        if solution is None:
+                            raise ValueError("Solution-centered latent sampling requires a runtime solution.")
+                        baseline = observed if conditions is None else None
+                        if baseline is None:
+                            # Overrides can supply fixed values missing from the baseline.
+                            missing = "nan" if condition_indices is not None else "error"
+                            baseline = self._encode_context(
+                                compression, inputs=inputs, solution=solution, conditions=None, missing=missing,
+                            )
+                        center = baseline[free]
+                        invalid = jnp.any(~jnp.isfinite(center))
+                        message = "Solution-centered latent sampling requires finite encoded free coordinates."
+                        if isinstance(invalid, jax.core.Tracer):
+                            center = eqx.error_if(center, invalid, message)
+                        elif invalid:
+                            raise ValueError(message)
+                    latent = self._draw_normal(
+                        key, compression, distribution, conditioned, condition_indices, sample_indices, center
+                    )
+                if condition_indices is not None:
+                    assert conditioned is not None
+                    latent = self._scatter_conditioned(conditioned, latent, condition_indices, sample_indices)
         return compression.reconstruct(latent) if self.reconstruct else self._unpack(latent, self.template)
 
     def sample(self, key: jaxtyping.Key, **kwargs: Any) -> jaxtyping.PyTree:

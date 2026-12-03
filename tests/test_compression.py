@@ -6,8 +6,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from romjax import load
 from romjax.compression import SVD, BlockLinearCompression, Compression
 from romjax.graph import FunctionGraph
 from romjax.nn import BlockLinearAutoencoder, LinearProjection
@@ -115,7 +116,7 @@ def test_compression_sampler_unpacks_and_reconstructs(tmp_path: Path) -> None:
     compression = SVD(rank=2, center=False).fit(_sample_pytree())
     artifact_path = compression.dump(tmp_path / "compression.h5")
     template = {"latent": jax.ShapeDtypeStruct((2,), jnp.float32)}
-    sampler = CompressionSampler(compression=artifact_path, distribution="uniform", template=template)
+    sampler = CompressionSampler(compression=artifact_path, distribution={"kind": "uniform"}, template=template)
 
     sampler.resolve_sampler()
     sample = sampler.sample(jax.random.key(3))
@@ -134,7 +135,9 @@ def test_compression_sampler_normal_uses_joint_covariance_by_default() -> None:
     key = jax.random.key(8)
 
     joint = CompressionSampler(compression=compression).sample(key)
-    marginal = CompressionSampler(compression=compression, marginal=True).sample(key)
+    marginal = CompressionSampler(
+        compression=compression, distribution={"kind": "normal", "covariance": "diagonal"}
+    ).sample(key)
 
     np.testing.assert_allclose(
         joint,
@@ -185,7 +188,7 @@ def test_compression_sampler_conditions_joint_normal_with_missing_nan_fill() -> 
     key = jax.random.key(9)
     sampler = CompressionSampler(
         compression=compression,
-        distribution="normal",
+        distribution={"kind": "normal"},
         conditioning={"blocks": [0], "missing": "nan"},
     )
 
@@ -198,8 +201,7 @@ def test_compression_sampler_conditions_joint_normal_with_missing_nan_fill() -> 
 
     marginal = CompressionSampler(
         compression=compression,
-        distribution="normal",
-        marginal=True,
+        distribution={"kind": "normal", "covariance": "diagonal"},
         conditioning={"blocks": [0], "missing": "nan"},
     ).sample(key, inputs={"x": jnp.asarray([1.5], dtype=jnp.float32)})
     expected_marginal = jax.random.normal(key, (1,)) * 3.0 - 2.0
@@ -216,7 +218,7 @@ def test_compression_sampler_conditions_singular_joint_normal() -> None:
     )
     sampler = CompressionSampler(
         compression=compression,
-        distribution="normal",
+        distribution={"kind": "normal"},
         conditioning={"blocks": [0], "missing": "nan"},
     )
 
@@ -229,7 +231,7 @@ def test_compression_sampler_uniform_condition_overlay_and_missing_error() -> No
     compression = _conditionable_block_compression()
     default_sampler = CompressionSampler(
         compression=compression,
-        distribution="uniform",
+        distribution={"kind": "uniform"},
         conditioning={"blocks": [0]},
     )
     with pytest.raises(ValueError, match="outputs.y"):
@@ -237,7 +239,7 @@ def test_compression_sampler_uniform_condition_overlay_and_missing_error() -> No
 
     sampler = CompressionSampler(
         compression=compression,
-        distribution="uniform",
+        distribution={"kind": "uniform"},
         conditioning={"indices": [0], "missing": "nan"},
     )
     sample = sampler.sample(
@@ -257,13 +259,13 @@ def test_compression_sampler_rejects_artifact_conditioning_and_handles_all_fixed
     with pytest.raises(ValueError, match="does not support conditioning"):
         CompressionSampler(
             compression=compression,
-            distribution="artifact",
+            distribution={"kind": "artifact"},
             conditioning={"indices": [0]},
         ).resolve_sampler()
 
     sampler = CompressionSampler(
         compression=compression,
-        distribution="uniform",
+        distribution={"kind": "uniform"},
         conditioning={"indices": [0, 1]},
     )
     kwargs = {
@@ -629,3 +631,109 @@ def test_svd_orbax_checkpoint_matches_nested_compare_template(tmp_path):
     np.testing.assert_allclose(projection.bias, compression.mean)
     assert params["residual transform"] is None
     assert "matrix" not in params
+
+
+@pytest.mark.parametrize("center,covariance,expected_mean,variance", [
+    ("empirical", "full", 1.0, 2.0),
+    ("solution", "full", 5.0, 2.0),
+    ("solution", "diagonal", 5.0, 2.25),
+])
+def test_compression_sampler_scaled_normal(center, covariance, expected_mean, variance):
+    compression = _conditionable_block_compression().model_copy(update={"latent_mean": np.zeros(2)})
+    sampler = CompressionSampler(
+        compression=compression,
+        distribution={"kind": "normal", "center": center, "covariance": covariance, "covariance_scale": 0.25},
+        conditioning={"blocks": [0], "missing": "nan"},
+    ).resolve_sampler()
+    keys = jax.random.split(jax.random.key(42), 2)
+
+    def draw(key):
+        return sampler.sample(
+            key,
+            inputs={"x": jnp.array([0.0])},
+            solution={"y": jnp.array([5.0])},
+            conditions={"inputs": {"x": jnp.array([2.0])}, "outputs": {"y": jnp.array([99.0])}},
+        )
+
+    def reference(key):
+        if covariance == "diagonal":
+            return expected_mean + 1.5 * jax.random.normal(key, (1,))
+        return jax.random.multivariate_normal(
+            key, jnp.array([expected_mean]), jnp.array([[variance]]), method="svd"
+        )
+
+    samples = jax.jit(jax.vmap(draw))(keys)
+    np.testing.assert_array_equal(samples[:, 0], [2.0, 2.0])
+    np.testing.assert_allclose(samples[:, 1:], jax.vmap(reference)(keys), rtol=1e-6)
+
+
+@pytest.mark.parametrize("options", [
+    {"distribution": "normal"},
+    {"marginal": True},
+    {"distribution": {}},
+    {"distribution": {"kind": "unknown"}},
+    {"distribution": {"kind": "uniform", "center": "solution"}},
+    {"distribution": {"kind": "artifact", "covariance_scale": 0.0}},
+    *({"distribution": {"kind": "normal", "covariance_scale": scale}}
+      for scale in (-1.0, float("inf"), float("nan"))),
+])
+def test_compression_sampler_rejects_invalid_distribution(options):
+    with pytest.raises(ValidationError):
+        CompressionSampler(compression="compression.h5", **options)
+
+
+def test_compression_sampler_distribution_round_trip():
+    sampler = CompressionSampler(compression="compression.h5")
+    data = sampler.model_dump()
+    assert data["distribution"] == {
+        "kind": "normal", "center": "empirical", "covariance": "auto", "covariance_scale": 1.0,
+    }
+    assert CompressionSampler.model_validate(data).model_dump() == data
+
+
+def test_compression_sampler_solution_center_without_conditioning():
+    compression = _conditionable_block_compression()
+    sampler = CompressionSampler(
+        compression=compression,
+        distribution={"kind": "normal", "center": "solution", "covariance_scale": 0.0},
+    )
+    key = jax.random.key(42)
+    inputs = {"x": jnp.array([2.0])}
+    np.testing.assert_array_equal(sampler.sample(key, inputs=inputs, solution={"y": jnp.array([5.0])}), [2, 5])
+    with pytest.raises(ValueError, match="runtime solution"):
+        sampler.sample(key, inputs=inputs)
+    with pytest.raises(ValueError, match="finite encoded"):
+        sampler.sample(key, inputs=inputs, solution={"y": jnp.array([jnp.inf])})
+
+    all_fixed = CompressionSampler(
+        compression=compression,
+        distribution=sampler.distribution,
+        conditioning={"indices": [0, 1], "missing": "nan"},
+    )
+    np.testing.assert_array_equal(
+        all_fixed.sample(key, inputs=inputs, conditions={"outputs": {"y": jnp.array([3.0])}}), [2, 3]
+    )
+
+
+def test_compression_sampler_normal_covariance_fallback():
+    compression = _conditionable_block_compression().model_copy(update={"latent_covariance": None})
+    key = jax.random.key(17)
+    expected = jax.random.normal(key, (2,)) * compression.latent_std + compression.latent_mean
+    np.testing.assert_allclose(CompressionSampler(compression=compression).sample(key), expected)
+    sampler = CompressionSampler(compression=compression, distribution={"kind": "normal", "covariance": "full"})
+    with pytest.raises(ValueError, match="saved latent covariance"):
+        sampler.sample(key)
+
+
+
+def test_compression_sampler_normal_yaml():
+    sampler = load(
+        "!romx:CompressionSampler\n"
+        "compression: compression.h5\n"
+        "distribution: {kind: normal, center: solution, covariance: diagonal, covariance_scale: 0.01}\n"
+        "conditioning: {blocks: [0], missing: nan}\n"
+    )
+    assert isinstance(sampler, CompressionSampler)
+    assert sampler.model_dump()["distribution"] == {
+        "kind": "normal", "center": "solution", "covariance": "diagonal", "covariance_scale": 0.01,
+    }

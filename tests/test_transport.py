@@ -659,7 +659,7 @@ def test_transport_compression_sampler_can_fill_a_skipped_solution(monkeypatch: 
     model = get_small_transport(
         outputs_sampler=CompressionSampler(
             compression=compression,
-            distribution="uniform",
+            distribution={"kind": "uniform"},
             reconstruct=True,
             conditioning={"blocks": [0], "missing": "nan"},
         )
